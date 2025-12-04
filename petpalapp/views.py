@@ -816,6 +816,10 @@ def sell_pet_info(request):
     # Get current listing price from database
     listing_price = ListingPrice.get_current_price()
     
+    # Calculate tax (13%)
+    tax = listing_price * Decimal('0.13')
+    total_amount = listing_price + tax
+    
     # Check if user has a valid payment with remaining submissions
     has_valid_payment = False
     remaining_submissions = 0
@@ -831,6 +835,8 @@ def sell_pet_info(request):
     
     context = {
         'listing_price': listing_price,
+        'service_tax': tax,
+        'total_amount': total_amount,
         'has_valid_payment': has_valid_payment,
         'remaining_submissions': remaining_submissions,
     }
@@ -1115,10 +1121,21 @@ def checkout(request):
         # This is the final checkout submission (not the initial POST from cart)
         print(f"DEBUG Checkout: Processing final checkout submission")
         
-        # Create order
+        # Calculate tax (13%)
+        tax = total * Decimal('0.13')
+        grand_total = total + tax
+        
+        # Round to 2 decimal places for eSewa
+        total = round(total, 2)
+        tax = round(tax, 2)
+        grand_total = round(grand_total, 2)
+        
+        # Create order with subtotal, tax, and grand total
         order = Order.objects.create(
             customer=request.user,
-            total_amount=total,
+            subtotal=total,
+            tax_amount=tax,
+            total_amount=grand_total,
             shipping_address=request.POST.get('shipping_address', ''),
             phone=request.POST.get('phone', ''),
             notes=request.POST.get('notes', '')
@@ -1140,26 +1157,29 @@ def checkout(request):
         selected_cart_item_ids = [item['cart_item'].id for item in cart_items]
         request.session['purchased_cart_items'] = selected_cart_item_ids
         
-        # Create transaction
+        # Create transaction with grand total including tax
         transaction_uuid = str(uuid.uuid4())
         transaction = Transaction.objects.create(
             order=order,
             transaction_uuid=transaction_uuid,
-            transaction_amount=total,
+            transaction_amount=grand_total,
             transaction_status='PENDING'
         )
         
-        # Initialize eSewa payment
+        # Initialize eSewa payment (amount must equal total_amount for eSewa validation)
+        # Format amounts with 2 decimal places
+        amount_str = f"{grand_total:.2f}"
+        
         epayment = EsewaPayment(
             product_code="EPAYTEST",
             success_url=request.build_absolute_uri(f'/payment/success/{transaction.id}/'),
             failure_url=f'http://localhost:8000/payment/failure/{transaction.id}/',
             secret_key='8gBm/:&EnhH.1/q',
-            amount=str(total),
+            amount=amount_str,
             tax_amount='0',
             product_service_charge='0',
             product_delivery_charge='0',
-            total_amount=str(total),
+            total_amount=amount_str,
             transaction_uuid=transaction_uuid,
         )
         
@@ -1169,6 +1189,9 @@ def checkout(request):
         form_html = epayment.generate_form()
         
         print("DEBUG: eSewa Form HTML generated for selected items")
+        print(f"DEBUG: amount={amount_str}, total_amount={amount_str}")
+        print(f"DEBUG: tax_amount=0, service_charge=0, delivery_charge=0")
+        print(f"DEBUG: Signature={epayment.signature}")
         
         context = {
             'order': order,
@@ -1180,9 +1203,15 @@ def checkout(request):
     # DON'T clear checkout items - keep them for form submission
     # They will be cleared after successful payment
     
+    # Calculate tax (13%)
+    tax = total * Decimal('0.13')
+    grand_total = total + tax
+    
     context = {
         'cart_items': cart_items,
-        'total': total,
+        'subtotal': total,
+        'tax': tax,
+        'total': grand_total,
     }
     return render(request, 'pages/checkout_form.html', context)
 
@@ -1327,14 +1356,28 @@ def listing_payment_checkout(request):
         # Get current listing price from database
         listing_price = ListingPrice.get_current_price()
         
-        # Create listing payment transaction
+        # Calculate tax (13%)
+        tax = listing_price * Decimal('0.13')
+        total_amount = listing_price + tax
+        
+        # Round to 2 decimal places
+        listing_price = round(listing_price, 2)
+        tax = round(tax, 2)
+        total_amount = round(total_amount, 2)
+        
+        # Create listing payment transaction with subtotal, tax, and total
         transaction_uuid = str(uuid.uuid4())
         listing_payment = ListingPayment.objects.create(
             user=request.user,
             transaction_uuid=transaction_uuid,
-            amount=listing_price,
+            subtotal=listing_price,
+            tax_amount=tax,
+            amount=total_amount,
             status='PENDING'
         )
+        
+        # Format amount with 2 decimal places
+        amount_str = f"{total_amount:.2f}"
         
         # Initialize eSewa payment
         epayment = EsewaPayment(
@@ -1343,11 +1386,11 @@ def listing_payment_checkout(request):
             # success_url=f'http://localhost:8000/listing-payment/success/{listing_payment.id}/',
             failure_url=f'http://localhost:8000/listing-payment/failure/{listing_payment.id}/',
             secret_key='8gBm/:&EnhH.1/q',
-            amount=str(listing_price),
+            amount=amount_str,
             tax_amount='0',
             product_service_charge='0',
             product_delivery_charge='0',
-            total_amount=str(listing_price),
+            total_amount=amount_str,
             transaction_uuid=transaction_uuid,
         )
         
@@ -1707,6 +1750,26 @@ def chat_messages(request):
     })
 
 @login_required
+def my_orders(request):
+    """Display all orders for the logged-in user"""
+    orders = Order.objects.filter(customer=request.user).order_by('-created_at')
+    
+    # Calculate order statistics
+    total_orders = orders.count()
+    processing_orders = orders.filter(status__in=['pending', 'processing']).count()
+    shipped_orders = orders.filter(status='shipped').count()
+    delivered_orders = orders.filter(status='delivered').count()
+    
+    context = {
+        'orders': orders,
+        'total_orders': total_orders,
+        'processing_orders': processing_orders,
+        'shipped_orders': shipped_orders,
+        'delivered_orders': delivered_orders,
+    }
+    return render(request, 'pages/my_orders.html', context)
+
+@login_required
 def order_detail(request, order_id):
     """Display order details for a specific order"""
     order = get_object_or_404(Order, order_id=order_id, customer=request.user)
@@ -1719,3 +1782,47 @@ def order_detail(request, order_id):
         'transaction': transaction,
     }
     return render(request, 'pages/order_detail.html', context)
+
+def earning_report_detail(request):
+    """Display earning report detail page"""
+    from django.db.models import Sum
+    
+    # Calculate Listing Payments Income (successful payments only)
+    listing_payments = ListingPayment.objects.filter(status='SUCCESS')
+    listing_count = listing_payments.count()
+    
+    # Use stored subtotal and tax values directly
+    listing_subtotal = listing_payments.aggregate(total=Sum('subtotal'))['total'] or Decimal('0')
+    listing_tax = listing_payments.aggregate(total=Sum('tax_amount'))['total'] or Decimal('0')
+    listing_total_with_tax = listing_payments.aggregate(total=Sum('amount'))['total'] or Decimal('0')
+    
+    # Calculate Accessory Sales Income (from completed orders)
+    completed_orders = Order.objects.filter(status__in=['processing', 'completed'])
+    accessory_order_count = completed_orders.count()
+    
+    # Use stored subtotal and tax values directly
+    accessory_subtotal = completed_orders.aggregate(total=Sum('subtotal'))['total'] or Decimal('0')
+    accessory_tax = completed_orders.aggregate(total=Sum('tax_amount'))['total'] or Decimal('0')
+    accessory_total_with_tax = completed_orders.aggregate(total=Sum('total_amount'))['total'] or Decimal('0')
+    
+    # Calculate Grand Totals
+    grand_subtotal = listing_subtotal + accessory_subtotal
+    grand_tax = listing_tax + accessory_tax
+    grand_total = listing_total_with_tax + accessory_total_with_tax
+    
+    context = {
+        'listing_count': listing_count,
+        'listing_subtotal': listing_subtotal,
+        'listing_tax': listing_tax,
+        'listing_total': listing_total_with_tax,
+        
+        'accessory_count': accessory_order_count,
+        'accessory_subtotal': accessory_subtotal,
+        'accessory_tax': accessory_tax,
+        'accessory_total': accessory_total_with_tax,
+        
+        'grand_subtotal': grand_subtotal,
+        'grand_tax': grand_tax,
+        'grand_total': grand_total,
+    }
+    return render(request, 'test.html', context)
